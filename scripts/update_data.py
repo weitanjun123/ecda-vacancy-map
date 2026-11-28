@@ -9,9 +9,11 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone, timedelta
 
 DATASET_ID = "d_696c994c50745b079b3684f0e90ffc53"
@@ -129,30 +131,70 @@ def postal6(p):
     return d.zfill(6)[-6:]
 
 
-def geocode(postal, address, cache):
-    key = postal or address
-    if not key:
-        return None
-    if key in cache:
-        return cache[key]
+class RateLimiter:
+    """At most `rate` calls per second across all threads (OneMap allows ~250/min)."""
+    def __init__(self, rate):
+        self.gap, self.next, self.lock = 1.0 / rate, 0.0, threading.Lock()
+
+    def wait(self):
+        with self.lock:
+            now = time.monotonic()
+            t = max(now, self.next)
+            self.next = t + self.gap
+        time.sleep(max(0.0, t - now))
+
+
+LIMITER = RateLimiter(3.5)  # ~210/min, safely under OneMap's 250/min
+
+
+def onemap_lookup(postal, address):
     for term in [t for t in (postal, address) if t]:
         q = urllib.parse.urlencode({"searchVal": term, "returnGeom": "Y", "getAddrDetails": "Y", "pageNum": 1})
+        LIMITER.wait()
         try:
-            res = http_json(f"{ONEMAP}?{q}")
+            res = http_json(f"{ONEMAP}?{q}", tries=3)
         except Exception as e:  # noqa
             print(f"  geocode error {term}: {e}")
-            res = {}
+            continue
         hits = res.get("results") or []
         if postal:
-            exact = [h for h in hits if h.get("POSTAL") == postal]
-            hits = exact or hits
-        time.sleep(0.3)  # OneMap allows ~250 calls/min
+            hits = [h for h in hits if h.get("POSTAL") == postal] or hits
         if hits:
             h = hits[0]
-            cache[key] = [round(float(h["LATITUDE"]), 6), round(float(h["LONGITUDE"]), 6)]
-            return cache[key]
-    cache[key] = None
+            return [round(float(h["LATITUDE"]), 6), round(float(h["LONGITUDE"]), 6)]
     return None
+
+
+def save_cache(cache):
+    tmp = GEO_CACHE + ".tmp"
+    json.dump(cache, open(tmp, "w"), indent=0, sort_keys=True)
+    os.replace(tmp, GEO_CACHE)
+
+
+def geocode_all(recs, cache, workers=4, checkpoint=200):
+    """Look up only postal codes not already in the cache, in parallel,
+    saving the cache every `checkpoint` lookups so a cut-off run loses nothing."""
+    todo = {}
+    for r in recs:
+        postal = postal6(first(r, "postal_code", "postalcode"))
+        address = first(r, "centre_address", "address")
+        key = postal or address
+        if key and not cache.get(key) and key not in todo:  # failed lookups are retried next run
+            todo[key] = (postal, address)
+    print(f"Geocoding {len(todo)} new locations ({len(cache)} already cached)…")
+    if not todo:
+        return
+    t0, done = time.time(), 0
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = {ex.submit(onemap_lookup, p, a): k for k, (p, a) in todo.items()}
+        for f in as_completed(futs):
+            cache[futs[f]] = f.result()
+            done += 1
+            if done % checkpoint == 0:
+                save_cache(cache)
+                print(f"  {done}/{len(todo)} geocoded, {time.time() - t0:.0f}s – cache saved")
+    save_cache(cache)
+    print(f"  geocoding done: {done} in {time.time() - t0:.0f}s")
 
 
 def parse_date(s):
@@ -190,11 +232,13 @@ def main():
     if os.path.exists(GEO_CACHE):
         cache = json.load(open(GEO_CACHE))
 
+    geocode_all(recs, cache)
+
     centres, missing = [], 0
     for r in recs:
         postal = postal6(first(r, "postal_code", "postalcode"))
         address = first(r, "centre_address", "address")
-        ll = geocode(postal, address, cache)
+        ll = cache.get(postal or address)
         if not ll:
             missing += 1
             continue
@@ -223,7 +267,6 @@ def main():
             "remarks": first(r, "remarks"),
         })
 
-    json.dump(cache, open(GEO_CACHE, "w"), indent=0, sort_keys=True)
     centres.sort(key=lambda c: c["name"])
 
     body = json.dumps(centres, ensure_ascii=False, sort_keys=True)
