@@ -1,0 +1,41 @@
+name: Update ECDA vacancy data
+
+on:
+  schedule:
+    - cron: "17 1 * * *"   # 09:17 SGT daily
+    - cron: "17 10 * * *"  # 18:17 SGT daily
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["scripts/**", ".github/workflows/update-data.yml"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch listing + geocode
+        run: python scripts/update_data.py
+      - name: Commit if changed
+        run: |
+          git config user.name "ecda-vacancy-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add data/
+          if git diff --cached --quiet; then
+            echo "No data change."
+          else
+            git commit -m "data: ECDA vacancies $(TZ=Asia/Singapore date '+%Y-%m-%d %H:%M SGT')"
+            git pull --rebase origin main
+            git push
+          fi
